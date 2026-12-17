@@ -77,3 +77,9 @@ export class CacheService {
 
 export const CACHE_SERVICE = Symbol('CACHE_SERVICE');
 export const CACHE_OPTIONS = Symbol('CACHE_OPTIONS');
+
+/** Plain-string token (NestJS parity). Resolves to the same CacheService instance as CACHE_SERVICE. */
+export const CACHE_MANAGER = 'CACHE_MANAGER';
+
+/** Alias for CacheService (documented as Cache with get/set/del/wrap). */
+export { CacheService as Cache };

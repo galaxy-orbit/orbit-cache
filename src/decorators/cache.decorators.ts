@@ -35,17 +35,39 @@ export function UseCache(options?: CacheKeyOptions): MethodDecorator {
   };
 }
 
-export function CacheEvict(key: string | string[]): MethodDecorator {
+export type CacheKeyInput = string | ((...args: any[]) => string);
+
+export interface CacheEvictOptions {
+  key: CacheKeyInput | CacheKeyInput[];
+}
+
+export interface CachePutOptions {
+  key: CacheKeyInput;
+}
+
+function unwrapKeyOption<T>(input: T | { key: T }): T {
+  if (input && typeof input === 'object' && !Array.isArray(input) && 'key' in (input as any)) {
+    return (input as any).key;
+  }
+  return input as T;
+}
+
+/** Alias of UseCache matching the documented Cacheable decorator name. */
+export const Cacheable = UseCache;
+
+export function CacheEvict(key: CacheKeyInput | CacheKeyInput[] | CacheEvictOptions): MethodDecorator {
   return (target, propertyKey, descriptor) => {
-    const keys = Array.isArray(key) ? key : [key];
+    const raw = unwrapKeyOption(key);
+    const keys = Array.isArray(raw) ? raw : [raw];
     Reflect.defineMetadata('cache:evict', keys, target, propertyKey);
     return descriptor;
   };
 }
 
-export function CachePut(key: string): MethodDecorator {
+export function CachePut(key: CacheKeyInput | CachePutOptions): MethodDecorator {
   return (target, propertyKey, descriptor) => {
-    Reflect.defineMetadata('cache:put', key, target, propertyKey);
+    const value = unwrapKeyOption(key);
+    Reflect.defineMetadata('cache:put', value, target, propertyKey);
     return descriptor;
   };
 }

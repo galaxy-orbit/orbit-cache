@@ -1,4 +1,5 @@
 import type { CacheStore } from '../interfaces/cache-store.interface';
+import { RespParser, encodeRespCommand, type RespValue } from './resp-parser';
 
 export interface RedisStoreOptions {
   host?: string;
@@ -7,116 +8,167 @@ export interface RedisStoreOptions {
   db?: number;
   ttl?: number;
   keyPrefix?: string;
+  /** Optional `redis://[:password@]host:port[/db]` URL. Explicit host/port/password/db take precedence. */
   url?: string;
+  /** Per-command timeout in milliseconds (default 5000). */
+  commandTimeoutMs?: number;
+}
+
+export interface ParsedCacheRedisUrl {
+  host: string;
+  port: number;
+  password?: string;
+  db?: number;
+}
+
+/** Parse a `redis://` URL into connection parts. Returns null for unparseable URLs. */
+export function parseCacheRedisUrl(url: string | undefined): ParsedCacheRedisUrl | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'redis:' && parsed.protocol !== 'rediss:') return null;
+    const port = parsed.port ? Number.parseInt(parsed.port, 10) : 6379;
+    const dbSegment = parsed.pathname.replace(/^\//, '');
+    const db = dbSegment ? Number.parseInt(dbSegment, 10) : undefined;
+    return {
+      host: parsed.hostname || 'localhost',
+      port: Number.isNaN(port) ? 6379 : port,
+      password: parsed.password ? decodeURIComponent(parsed.password) : undefined,
+      db: db !== undefined && !Number.isNaN(db) ? db : undefined,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export class RedisStore implements CacheStore {
   private client: any = null;
+  private connecting: Promise<void> | null = null;
   private readonly options: RedisStoreOptions;
   private readonly keyPrefix: string;
   private readonly defaultTtl: number;
+  private readonly parser = new RespParser();
+  private pendingResponses: Array<{ resolve: (value: any) => void; reject: (reason: any) => void }> = [];
+  private readonly timeoutMs: number;
 
   constructor(options: RedisStoreOptions = {}) {
     this.options = options;
     this.keyPrefix = options.keyPrefix || '';
     this.defaultTtl = options.ttl || 0;
+    this.timeoutMs = options.commandTimeoutMs ?? 5000;
+  }
+
+  private connectionTarget(): { hostname: string; port: number; password?: string; db?: number } {
+    const fromUrl = parseCacheRedisUrl(this.options.url);
+    return {
+      hostname: this.options.host || fromUrl?.host || 'localhost',
+      port: this.options.port || fromUrl?.port || 6379,
+      password: this.options.password ?? fromUrl?.password,
+      db: this.options.db ?? fromUrl?.db,
+    };
   }
 
   async connect(): Promise<void> {
-    const url = this.options.url || 
-      `redis://${this.options.host || 'localhost'}:${this.options.port || 6379}`;
+    if (this.client) return;
+    const target = this.connectionTarget();
 
     const socket = await Bun.connect({
-      hostname: this.options.host || 'localhost',
-      port: this.options.port || 6379,
+      hostname: target.hostname,
+      port: target.port,
       socket: {
-        data: (socket, data) => {
-          this.handleResponse(data);
+        data: (_socket, data) => {
+          this.handleData(data);
         },
-        error: (socket, error) => {
-          console.error('Redis error:', error);
+        error: (_socket, error) => {
+          this.failPending(error instanceof Error ? error : new Error(String(error)));
         },
         close: () => {
           this.client = null;
+          this.failPending(new Error('Redis connection closed'));
         },
       },
     });
 
     this.client = socket;
 
-    if (this.options.password) {
-      await this.sendCommand('AUTH', this.options.password);
+    if (target.password) {
+      await this.sendCommand('AUTH', target.password);
     }
 
-    if (this.options.db) {
-      await this.sendCommand('SELECT', String(this.options.db));
-    }
-  }
-
-  private pendingResponses: Array<{ resolve: Function; reject: Function }> = [];
-
-  private handleResponse(data: Buffer): void {
-    const response = data.toString();
-    const pending = this.pendingResponses.shift();
-    
-    if (pending) {
-      if (response.startsWith('-')) {
-        pending.reject(new Error(response.slice(1).trim()));
-      } else if (response.startsWith('+')) {
-        pending.resolve(response.slice(1).trim());
-      } else if (response.startsWith(':')) {
-        pending.resolve(parseInt(response.slice(1), 10));
-      } else if (response.startsWith('$')) {
-        const lines = response.split('\r\n');
-        const length = parseInt(lines[0].slice(1), 10);
-        if (length === -1) {
-          pending.resolve(null);
-        } else {
-          pending.resolve(lines[1]);
-        }
-      } else if (response.startsWith('*')) {
-        pending.resolve(this.parseArray(response));
-      } else {
-        pending.resolve(response);
-      }
+    if (target.db) {
+      await this.sendCommand('SELECT', String(target.db));
     }
   }
 
-  private parseArray(response: string): string[] {
-    const lines = response.split('\r\n');
-    const count = parseInt(lines[0].slice(1), 10);
-    const results: string[] = [];
-    
-    let i = 1;
-    for (let n = 0; n < count; n++) {
-      if (lines[i].startsWith('$')) {
-        const length = parseInt(lines[i].slice(1), 10);
-        i++;
-        if (length === -1) {
-          results.push(undefined as any);
-        } else {
-          results.push(lines[i]);
-          i++;
-        }
+  /** Feed raw socket bytes through the incremental RESP parser. */
+  handleData(data: Uint8Array | string): void {
+    try {
+      this.parser.append(data);
+      let value: RespValue | undefined;
+      while ((value = this.parser.parse()) !== undefined) {
+        const pending = this.pendingResponses.shift();
+        if (!pending) continue;
+        if (value instanceof Error) pending.reject(value);
+        else pending.resolve(value);
       }
+    } catch (error) {
+      this.parser.reset();
+      this.failPending(error instanceof Error ? error : new Error(String(error)));
     }
-    
-    return results;
+  }
+
+  private failPending(error: Error): void {
+    const pending = this.pendingResponses;
+    this.pendingResponses = [];
+    for (const entry of pending) entry.reject(error);
+  }
+
+  private async ensureConnected(): Promise<void> {
+    if (this.client) return;
+    if (!this.connecting) {
+      this.connecting = this.connect().finally(() => {
+        this.connecting = null;
+      });
+    }
+    await this.connecting;
   }
 
   private async sendCommand(...args: string[]): Promise<any> {
+    if (!this.client) {
+      await this.ensureConnected();
+    }
     if (!this.client) {
       throw new Error('Redis not connected');
     }
 
     return new Promise((resolve, reject) => {
-      this.pendingResponses.push({ resolve, reject });
-      
-      const command = `*${args.length}\r\n${args.map(arg => 
-        `$${Buffer.byteLength(arg)}\r\n${arg}`
-      ).join('\r\n')}\r\n`;
-      
-      this.client.write(command);
+      const entry = {
+        resolve: (value: any) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        reject: (reason: any) => {
+          clearTimeout(timer);
+          reject(reason);
+        },
+      };
+      const timer = setTimeout(() => {
+        const index = this.pendingResponses.indexOf(entry);
+        if (index !== -1) this.pendingResponses.splice(index, 1);
+        reject(new Error(`Redis command timed out after ${this.timeoutMs}ms`));
+      }, this.timeoutMs);
+      (timer as any)?.unref?.();
+
+      this.pendingResponses.push(entry);
+
+      try {
+        this.client.write(encodeRespCommand(args));
+      } catch (error) {
+        const index = this.pendingResponses.indexOf(entry);
+        if (index !== -1) this.pendingResponses.splice(index, 1);
+        clearTimeout(timer);
+        reject(error);
+      }
     });
   }
 
@@ -127,8 +179,15 @@ export class RedisStore implements CacheStore {
   async get<T>(key: string): Promise<T | undefined> {
     try {
       const result = await this.sendCommand('GET', this.prefixKey(key));
-      if (result === null) return undefined;
-      return JSON.parse(result) as T;
+      if (result === null || result === undefined) return undefined;
+      if (typeof result === 'string') {
+        try {
+          return JSON.parse(result) as T;
+        } catch {
+          return undefined;
+        }
+      }
+      return result as T;
     } catch {
       return undefined;
     }
@@ -163,9 +222,10 @@ export class RedisStore implements CacheStore {
 
   async keys(pattern: string = '*'): Promise<string[]> {
     const result = await this.sendCommand('KEYS', this.prefixKey(pattern));
-    return (result || []).map((key: string) => 
-      key.slice(this.keyPrefix.length)
-    );
+    if (!Array.isArray(result)) return [];
+    return result
+      .filter((key: unknown): key is string => typeof key === 'string')
+      .map((key: string) => (this.keyPrefix && key.startsWith(this.keyPrefix) ? key.slice(this.keyPrefix.length) : key));
   }
 
   async has(key: string): Promise<boolean> {
@@ -175,10 +235,12 @@ export class RedisStore implements CacheStore {
 
   async mget<T>(...keys: string[]): Promise<(T | undefined)[]> {
     if (keys.length === 0) return [];
-    
+
     const result = await this.sendCommand('MGET', ...keys.map(k => this.prefixKey(k)));
-    return (result || []).map((value: string | null) => {
-      if (value === null) return undefined;
+    if (!Array.isArray(result)) return keys.map(() => undefined);
+    return result.map((value: unknown) => {
+      if (value === null || value === undefined) return undefined;
+      if (typeof value !== 'string') return value as T;
       try {
         return JSON.parse(value) as T;
       } catch {
@@ -203,5 +265,6 @@ export class RedisStore implements CacheStore {
       this.client.end();
       this.client = null;
     }
+    this.failPending(new Error('Redis connection closed'));
   }
 }

@@ -22,7 +22,7 @@ export class MemoryStore implements CacheStore {
 
   async get<T>(key: string): Promise<T | undefined> {
     const entry = this.cache.get(key);
-    
+
     if (!entry) {
       return undefined;
     }
@@ -62,12 +62,18 @@ export class MemoryStore implements CacheStore {
 
   async keys(pattern?: string): Promise<string[]> {
     const allKeys = Array.from(this.cache.keys());
-    
+
     if (!pattern) {
       return allKeys;
     }
 
-    const regex = new RegExp(pattern.replace(/\*/g, '.*'));
+    // Redis-style glob: '*' -> any run of characters, '?' -> one character.
+    // Every other regex metacharacter in the pattern must be escaped literally.
+    const escaped = pattern
+      .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+      .replace(/\*/g, '.*')
+      .replace(/\?/g, '.');
+    const regex = new RegExp(`^${escaped}$`);
     return allKeys.filter(key => regex.test(key));
   }
 
@@ -92,12 +98,19 @@ export class MemoryStore implements CacheStore {
     }
   }
 
-  private cleanup(): void {
+  /** Remove expired entries. Exposed so applications can reclaim memory deterministically. */
+  cleanup(): void {
     const now = Date.now();
     for (const [key, entry] of this.cache.entries()) {
       if (entry.expiry !== null && now > entry.expiry) {
         this.cache.delete(key);
       }
     }
+  }
+
+  /** Number of live entries (after purging expired ones). */
+  size(): number {
+    this.cleanup();
+    return this.cache.size;
   }
 }

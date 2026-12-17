@@ -144,6 +144,26 @@ describe('CacheInterceptor', () => {
     expect(await service.get('user:7')).toBeUndefined();
   });
 
+  test('CacheEvict stacked with CachePut evicts first, then stores the fresh result', async () => {
+    const service = makeService();
+    await service.set('products:all', ['stale']);
+
+    class Products {
+      @CacheEvict({ key: 'products:all' })
+      @CachePut({ key: (id: string) => `product:${id}` })
+      async update(id: string) { return { id, name: 'fresh' }; }
+    }
+
+    const interceptor = new CacheInterceptor(service);
+    const result: any = await interceptor.intercept(makeContext(Products, 'update', ['9']), {
+      handle: async () => ({ id: '9', name: 'fresh' }),
+    } as any);
+
+    expect(result).toEqual({ id: '9', name: 'fresh' });
+    expect(await service.get('products:all')).toBeUndefined();
+    expect(await service.get<any>('product:9')).toEqual({ id: '9', name: 'fresh' });
+  });
+
   test('CachePut stores the result and returns it without pre-reading', async () => {
     const service = makeService();
 

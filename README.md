@@ -10,9 +10,6 @@ Part of the [Orbit framework](https://github.com/galaxy-orbit/packages) — a Ne
 ```bash
 bun add @galaxy-stack/orbit-cache
 ```
-
-# @galaxy-stack/orbit-cache
-
 ## Mô tả
 Module caching cho Orbit với hỗ trợ Memory store và Redis store.
 
@@ -114,7 +111,7 @@ class MyService {
 
 ```typescript
 interface CacheService {
-  get<T>(key: string): Promise<T | null>;
+  get<T>(key: string): Promise<T | undefined>;
   set(key: string, value: any, ttl?: number): Promise<void>;
   del(key: string): Promise<void>;
   has(key: string): Promise<boolean>;
@@ -126,4 +123,25 @@ interface CacheService {
 ## TTL (Time To Live)
 - Tính bằng giây
 - `0` = không expire
-- Mặc định: 300 (5 phút)
+- Mặc định: 0 khi không cấu hình `ttl`
+
+## Interceptor key semantics (CacheInterceptor)
+
+Applied with `@UseInterceptors(CacheInterceptor)` (provided by `CacheModule`).
+For real HTTP requests `context.getArgs()` is `[request, response, next]`:
+
+- Static `@CacheKey('product')` → `<base>:<METHOD>:<pathname><search>`
+  (e.g. `product:GET:/products/1`), so parameterized routes never collide and
+  query strings are part of the scope.
+- Function keys (`@CacheKey((req) => ...)`, `@CacheEvict(fn)`, `@CachePut(fn)`)
+  receive `(request, response, next)` and the returned string is used verbatim.
+- `@CacheEvict('product')` deletes `product` plus the `product:*` family (and
+  supports wildcard patterns like `product:*` via `keys()` + `mdel`).
+- `@CachePut` uses the same derivation as `@CacheKey`; stacked with `@CacheEvict`
+  it evicts first, then stores the fresh result.
+- Unit-mock contexts without a Web Request keep legacy arg-hash keys.
+
+Stores: `MemoryStore` (`max` LRU, `ttl`, glob `keys()` with `*`/`?` only,
+`cleanup()`/`size()`) and `RedisStore` (incremental RESP parser, `url` /
+`host`/`port`/`password`/`db`, `keyPrefix`, `commandTimeoutMs`). `redis` store
+connects lazily on first command.
