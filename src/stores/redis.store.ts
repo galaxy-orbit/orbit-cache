@@ -72,31 +72,46 @@ export class RedisStore implements CacheStore {
     if (this.client) return;
     const target = this.connectionTarget();
 
+    let socketRef: any = null;
     const socket = await Bun.connect({
       hostname: target.hostname,
       port: target.port,
       socket: {
         data: (_socket, data) => {
+          // Ignore frames from a socket that was replaced by a reconnect.
+          if (socketRef && this.client !== socketRef) return;
           this.handleData(data);
         },
         error: (_socket, error) => {
+          if (socketRef && this.client !== socketRef) return;
           this.failPending(error instanceof Error ? error : new Error(String(error)));
         },
         close: () => {
+          // A stale socket closing after a reconnect must not tear down the new client.
+          if (socketRef && this.client !== socketRef) return;
           this.client = null;
+          this.parser.reset();
           this.failPending(new Error('Redis connection closed'));
         },
       },
     });
 
+    socketRef = socket;
     this.client = socket;
+    this.parser.reset();
 
-    if (target.password) {
-      await this.sendCommand('AUTH', target.password);
-    }
+    try {
+      if (target.password) {
+        await this.sendCommand('AUTH', target.password);
+      }
 
-    if (target.db) {
-      await this.sendCommand('SELECT', String(target.db));
+      if (target.db) {
+        await this.sendCommand('SELECT', String(target.db));
+      }
+    } catch (error) {
+      // AUTH/SELECT failure must not leave a half-configured client cached.
+      await this.disconnect();
+      throw error;
     }
   }
 
@@ -176,6 +191,17 @@ export class RedisStore implements CacheStore {
     return this.keyPrefix + key;
   }
 
+  /** Escape Redis glob metacharacters so a literal keyPrefix never acts as a pattern. */
+  private escapeGlobPattern(value: string): string {
+    return value.replace(/[\\*?[\]]/g, (match) => '\\' + match);
+  }
+
+  /** PING the server (connects lazily). Useful for health checks and live test gating. */
+  async ping(): Promise<string> {
+    const result = await this.sendCommand('PING');
+    return typeof result === 'string' ? result : String(result);
+  }
+
   async get<T>(key: string): Promise<T | undefined> {
     try {
       const result = await this.sendCommand('GET', this.prefixKey(key));
@@ -196,6 +222,9 @@ export class RedisStore implements CacheStore {
   async set<T>(key: string, value: T, ttl?: number): Promise<void> {
     const prefixedKey = this.prefixKey(key);
     const serialized = JSON.stringify(value);
+    if (serialized === undefined) {
+      throw new Error(`RedisStore: cannot cache undefined value for key "${key}" (use del() to remove keys)`);
+    }
     const effectiveTtl = ttl ?? this.defaultTtl;
 
     if (effectiveTtl > 0) {
@@ -221,7 +250,10 @@ export class RedisStore implements CacheStore {
   }
 
   async keys(pattern: string = '*'): Promise<string[]> {
-    const result = await this.sendCommand('KEYS', this.prefixKey(pattern));
+    const matchPattern = this.keyPrefix
+      ? this.escapeGlobPattern(this.keyPrefix) + pattern
+      : pattern;
+    const result = await this.sendCommand('KEYS', matchPattern);
     if (!Array.isArray(result)) return [];
     return result
       .filter((key: unknown): key is string => typeof key === 'string')
@@ -261,9 +293,15 @@ export class RedisStore implements CacheStore {
   }
 
   async disconnect(): Promise<void> {
-    if (this.client) {
-      this.client.end();
-      this.client = null;
+    const client = this.client;
+    this.client = null;
+    this.parser.reset();
+    if (client) {
+      try {
+        client.end();
+      } catch {
+        // Ignore socket teardown errors — the connection is being discarded.
+      }
     }
     this.failPending(new Error('Redis connection closed'));
   }
