@@ -1,6 +1,6 @@
 {
   "name": "@galaxy-stack/orbit-cache",
-  "version": "0.1.12",
+  "version": "0.1.13",
   "description": "Caching module for Orbit framework",
   "type": "module",
   "main": "./dist/index.js",
@@ -20,17 +20,29 @@
     "changeset": "changeset"
   },
   "dependencies": {
-    "@galaxy-stack/orbit-core": "^0.3.1"
+    "@galaxy-stack/orbit-core": "^0.4.0"
   },
   "devDependencies": {
-    "@galaxy-stack/orbit-common": "^0.2.0",
+    "@galaxy-stack/orbit-common": "^0.3.0",
     "typescript": "^5.0.0",
     "reflect-metadata": "^0.2.2",
     "@changesets/cli": "^2.27.0",
     "@types/bun": "latest",
     "@types/node": "^22.0.0"
   },
+  "keywords": [
+    "orbit",
+    "bun",
+    "cache",
+    "caching",
+    "redis",
+    "decorators",
+    "nestjs-style"
+  ],
   "author": "Orbit Team",
+  "sideEffects": [
+    "./dist/index.js"
+  ],
   "license": "MIT",
   "publishConfig": {
     "access": "public"
